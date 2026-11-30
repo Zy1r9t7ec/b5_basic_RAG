@@ -1,86 +1,75 @@
+# Local PDF RAG
 
-# Local PDF RAG Pipeline
+A small retrieval-augmented generation pipeline that answers questions about a PDF without anything leaving the machine. Text extraction, embeddings, the vector store and the language model all run locally, using Ollama for the models and ChromaDB for storage. I built it in March 2026 as a from-scratch RAG exercise, using the "AI Agents Handbook" PDF as the test document.
 
-A minimal, high-performance Retrieval-Augmented Generation (RAG) pipeline built to run entirely on local hardware. This project enables private, secure, and cost-free interaction with local PDF documents using ChromaDB for vector storage and Ollama for running Small Language Models (SLMs).
+## How it works
 
----
+`main.py` does everything in one script:
 
-## Key Features
-* **100% Local Execution**: All data processing and model inference occur on-device. This ensures that sensitive information from documents like the AI Agents Handbook remains private.
-* **Smart Re-indexing**: Employs a configuration hash (MD5) to monitor changes in the source PDF or chunking parameters. This ensures the database is only rebuilt when necessary, saving computational resources.
-* **Apple Silicon Optimization**: Specifically configured to utilize Metal acceleration on M-series MacBooks through the Ollama framework.
-* **Persistent Vector Storage**: Document embeddings are committed to disk, allowing for immediate query capabilities upon restarting the application without re-processing the document.
+1. **Extract.** `pypdf` reads the PDF page by page and concatenates the text. Pages with no extractable text (usually images) are reported and skipped.
+2. **Chunk.** The text is split into fixed windows of 1000 characters with a 250-character overlap (a step of 750). Whitespace-only chunks are dropped.
+3. **Embed and store.** Each chunk is embedded with an Ollama embedding model and added to a persistent ChromaDB collection on disk.
+4. **Retrieve.** In the question loop, the question is embedded with the same model and the 6 nearest chunks are fetched from Chroma.
+5. **Generate.** The chunks are joined into a `Context: ... Question: ... Answer using the context above:` prompt and sent to a local Ollama model, `llama3.2:3b` by default.
 
----
+```mermaid
+flowchart LR
+    PDF --> E[pypdf text] --> C[1000-char chunks<br/>250 overlap] --> V[Ollama embeddings] --> DB[(ChromaDB<br/>on disk)]
+    Q[Question] --> QE[Ollama embedding] --> DB
+    DB -->|top 6 chunks| P[Prompt] --> LLM[llama3.2:3b via Ollama] --> A[Answer]
+```
 
-## Tech Stack
+## Design decisions
 
-### 1. Models (via Ollama)
-* **LLM/SLM**: **llama3.2:3b** — A lightweight, high-performance 3-billion parameter model. It is used as the reasoning engine to synthesize answers based on retrieved context.
-* **Embedding Model**: **nomic-embed-text** — A specialized model used to transform text into high-dimensional vectors, enabling semantic search capabilities.
+- **Re-index only when something changed.** Embedding a whole PDF locally takes a while, so the index is persisted. To avoid answering from a stale index, the collection is stamped with an MD5 hash of the PDF path, its file size, the chunk size and the overlap. On start-up the script compares that hash and rebuilds the collection only if it differs or the collection is empty.
+- **Character-based chunks with a large overlap.** Fixed-size character windows are the simplest splitter to reason about. The first version used a 150-character overlap and retrieved 2 chunks; the current one uses 250 and 6, which gives the model more surrounding text at the cost of a longer prompt.
+- **No framework.** The pipeline calls `ollama` and `chromadb` directly instead of going through LangChain or LlamaIndex. The whole pipeline is about 100 lines, and every stage can be changed in place.
+- **Small local model.** A 3B model keeps generation fast on a laptop. The trade-off is weaker reasoning on questions that need more than fact lookup from the retrieved text.
 
-### 2. Core Libraries
-* **ChromaDB**: The primary vector database used to store, index, and query document embeddings.
-* **PyPDF**: Utilized for extracting raw text from multi-page PDF documents.
-* **Python-Dotenv**: Manages configuration and environment variables to keep the codebase clean.
+## Running it locally
 
----
+Prerequisites: Python 3.9+ and [Ollama](https://ollama.com) running locally.
 
-## Pipeline Workflow
+```bash
+ollama pull llama3.2:3b
+ollama pull mxbai-embed-large
 
-The system follows a standard RAG architecture divided into three logical phases:
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+```
 
-### Phase 1: Ingestion and Chunking
-The system extracts text from all 46 pages of the document. The text is then divided using a sliding window approach:
-* **Chunk Size**: 1000 characters.
-* **Overlap**: 250 characters. This overlap is critical for maintaining semantic continuity, ensuring that specific case studies are not fragmented across chunks.
+Create a `.env` in the repo root. All four variables are required; the script has no defaults.
 
-### Phase 2: Vectorization and Storage
-Each text fragment is passed to the local embedding model. The resulting vectors represent the "meaning" of the text. These are stored in ChromaDB, which creates a searchable index of the entire handbook.
+```text
+EMBED_MODEL="mxbai-embed-large"
+LLM_MODEL="llama3.2:3b"
+CHROMA_PATH="./chroma_db"
+PDF_NAME="AI Agents Handbook.pdf"
+```
 
-### Phase 3: Retrieval and Augmented Generation
-1. **Query Transformation**: The user's natural language question is converted into a vector.
-2. **Similarity Search**: ChromaDB identifies the top **6** most relevant text segments based on vector distance.
-3. **Prompt Augmentation**: The retrieved facts—such as the prediction that **15%** of work decisions will be autonomous by 2028—are inserted into a structured prompt.
-4. **Grounded Generation**: The SLM generates a final response restricted strictly to the provided context to prevent hallucinations.
+Any Ollama embedding model works (e.g. `nomic-embed-text`); delete `chroma_db/` after switching models so the index is rebuilt with the new embeddings.
 
----
+```bash
+python main.py
+```
 
-## Setup and Installation
+The first run indexes the PDF and prints progress every 10 chunks; later runs reuse the stored index. Type a question at the prompt, or `exit` to quit. To use another document, put the PDF in the repo root and change `PDF_NAME`.
 
-1. **Install Ollama**: Download the application and pull the required models via terminal:
-   ```bash
-   ollama pull llama3.2:3b
-   ollama pull nomic-embed-text
-   ```
+## Project structure
 
-2. **Environment Setup**:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
-   ```
+```
+main.py                  The whole pipeline: extract, chunk, embed, index, query loop
+requirements.txt         ollama, chromadb, pypdf, python-dotenv
+AI Agents Handbook.pdf   Sample document used for testing
+chroma_db/               Created on first run (git-ignored)
+```
 
-3. **Configuration**:
-   Create a `.env` file in the root directory:
-   ```text
-   EMBED_MODEL="nomic-embed-text"
-   LLM_MODEL="llama3.2:3b"
-   CHROMA_PATH="./chroma_db"
-   PDF_NAME="AI Agents Handbook.pdf"
-   ```
+## Next steps
 
-4. **Execution**:
-   ```bash
-   python main.py
-   ```
+- Cite the source page for each answer.
+- Use a sentence-aware splitter and batch the embedding requests.
+- Index several documents at once and add a small evaluation set for retrieval quality.
 
----
+## License
 
-## Known Failure Modes
-* **Context Fragmentation**: Even with overlap, complex data tables or very long sentences may be split, causing a loss of context.
-* **Small Model Bias**: A 3B model may occasionally struggle with highly complex reasoning compared to larger models, though it excels at direct fact extraction from context.
-* **Parser Limitations**: Standard text extraction may fail on image-heavy pages or non-standard PDF encodings, potentially leading to missing information from certain sections of the handbook.
-
----
-
+MIT, see `LICENSE`.
